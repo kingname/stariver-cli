@@ -321,10 +321,15 @@ async function commandHistory(ctx: CommandContext, kind: string, requestedAction
 
   if (kind === "combine") {
     if (action === "list") {
-      const body = await ctx.api.json<JsonObject>(query("/api/combine/sessions", { cursor: stringFlag(ctx.args, "cursor") }));
+      const sessionKind = stringFlag(ctx.args, "session-kind") || "all";
+      if (!["all", "standard", "comparison"].includes(sessionKind)) throw new Error("--session-kind 支持 all、standard 和 comparison");
+      const body = await ctx.api.json<JsonObject>(query("/api/combine/sessions", {
+        cursor: stringFlag(ctx.args, "cursor"), session_kind: sessionKind,
+      }));
+      if (body.success === false) throw new Error(String(body.message || "合盘历史读取失败"));
       if (ctx.json) return output(body, true);
       asArray<JsonObject>(body.data).forEach((item) => {
-        console.log(`${item.session_id}\t${item.created_at || ""}\t${item.name_1 || "甲方"} × ${item.name_2 || "乙方"}\t${item.combine_type || ""}`);
+        console.log(`${item.session_id}\t${item.created_at || ""}\t${combinePeopleLabel(item)}\t${item.combine_type || ""}`);
       });
       return;
     }
@@ -376,7 +381,7 @@ async function commandTongpan(ctx: CommandContext): Promise<void> {
   output(ctx.json ? { task_id: id, report_id: id, status: "completed", markdown } : markdown, ctx.json);
 }
 
-type StreamResult = { content: string; history_id?: string; result?: unknown };
+type StreamResult = { content: string; history_id?: string; result?: unknown; warnings?: string[] };
 
 async function streamRequest(ctx: CommandContext, path: string, body: JsonObject, streamOutput = true): Promise<StreamResult> {
   const eventId = String(body.event_id || crypto.randomUUID());
@@ -384,6 +389,7 @@ async function streamRequest(ctx: CommandContext, path: string, body: JsonObject
   let content = "";
   let historyId = "";
   let result: unknown;
+  const warnings: string[] = [];
   for (let retry = 0; retry < STREAM_MAX_RETRIES; retry += 1) {
     try {
       await ctx.api.sse(path, { ...body, event_id: eventId, last_event_id: lastEventId }, (event) => {
@@ -401,6 +407,12 @@ async function streamRequest(ctx: CommandContext, path: string, body: JsonObject
         }
         if (event.type === "meta") return;
         if (event.type === "error") throw new ApiError(String(parsed.message || event.data), 400);
+        if (typeof parsed.error === "string" && parsed.error) throw new ApiError(parsed.error, 400);
+        if (typeof parsed.warning === "string" && parsed.warning) {
+          warnings.push(parsed.warning);
+          if (!ctx.json) console.error(parsed.warning);
+          return;
+        }
         const chunk = eventChunk(event.data);
         if (chunk) {
           content += chunk;
@@ -408,7 +420,7 @@ async function streamRequest(ctx: CommandContext, path: string, body: JsonObject
         }
       });
       if (!ctx.json && streamOutput && content && !content.endsWith("\n")) process.stdout.write("\n");
-      return { content, history_id: historyId || undefined, result };
+      return { content, history_id: historyId || undefined, result, warnings: warnings.length ? warnings : undefined };
     } catch (error) {
       if (error instanceof ApiError && error.status >= 400 && error.status < 500) throw error;
       if (retry === STREAM_MAX_RETRIES - 1) throw error;
@@ -504,7 +516,66 @@ async function commandLuogua(ctx: CommandContext): Promise<void> {
   }
 }
 
-async function commandCombine(ctx: CommandContext): Promise<void> {
+function combinePeopleLabel(item: JsonObject): string {
+  if (item.common_name) return `合盘对比 · ${item.common_name} · ${item.comparison_name_1} vs ${item.comparison_name_2}`;
+  return `${item.name_1 || "甲方"} × ${item.name_2 || "乙方"}`;
+}
+
+async function selectCombineSession(ctx: CommandContext, flagName: string, sourceSessionId = ""): Promise<string> {
+  const id = stringFlag(ctx.args, flagName);
+  if (id) return id;
+  if (!isInteractive(ctx.json)) throw new Error(`缺少 --${flagName} <合盘会话ID>`);
+  let cursor = "";
+  while (true) {
+    const path = sourceSessionId ? "/api/combine/comparison/candidates" : "/api/combine/sessions";
+    const body = await ctx.api.json<JsonObject>(query(path, {
+      source_session_id: sourceSessionId,
+      session_kind: sourceSessionId ? "" : "standard",
+      cursor,
+    }));
+    if (body.success === false) throw new Error(String(body.message || "合盘列表读取失败"));
+    const rows = asArray<JsonObject>(body.data);
+    cursor = sourceSessionId
+      ? String(body.next_cursor || "")
+      : rows.length === 20 ? String(rows.at(-1)?._id || "") : "";
+    if (!rows.length && cursor) continue;
+    const selected = await choose<JsonObject | null>(
+      sourceSessionId ? "请选择要对比的另一份合盘" : "请选择来源合盘",
+      cursor ? [...rows, null] : rows,
+      (item) => item ? `${combinePeopleLabel(item)} · ${item.combine_type} · ${item.created_at || ""} · ${item.session_id}` : "加载更多",
+    );
+    if (selected) return String(selected.session_id);
+  }
+}
+
+async function commandCombineCandidates(ctx: CommandContext): Promise<void> {
+  const sourceSessionId = await selectCombineSession(ctx, "source-session");
+  const body = await ctx.api.json<JsonObject>(query("/api/combine/comparison/candidates", {
+    source_session_id: sourceSessionId, cursor: stringFlag(ctx.args, "cursor"),
+  }));
+  if (body.success === false) throw new Error(String(body.message || "合盘候选读取失败"));
+  if (ctx.json) return output(body, true);
+  const rows = asArray<JsonObject>(body.data);
+  rows.forEach((item) => console.log(`${item.session_id}\t${item.created_at || ""}\t${combinePeopleLabel(item)}\t${item.combine_type || ""}`));
+  if (!rows.length) console.log("本页没有可对比的合盘。");
+  if (body.next_cursor) console.error(`继续查询：stariver combine candidates --source-session ${sourceSessionId} --cursor ${body.next_cursor}`);
+}
+
+async function commandCombineCompare(ctx: CommandContext): Promise<void> {
+  const first = await selectCombineSession(ctx, "source-session");
+  const second = await selectCombineSession(ctx, "source-session-2", first);
+  if (first === second) throw new Error("合盘对比需要选择两份不同的合盘");
+  const sources = { source_session_id_1: first, source_session_id_2: second };
+  await streamCombine(ctx, "/api/combine/comparison/sse", {
+    ...sources,
+    session_id: stringFlag(ctx.args, "session") || crypto.randomUUID(),
+  }, { session_kind: "comparison", ...sources });
+}
+
+async function commandCombine(ctx: CommandContext, action: string): Promise<void> {
+  if (action === "candidates") return await commandCombineCandidates(ctx);
+  if (action === "compare") return await commandCombineCompare(ctx);
+  if (action) throw new Error("combine 支持 candidates 和 compare；生成普通合盘时无需子命令");
   const isCombineReport = (report: ReportRow) => report.report_type !== "tongpan";
   const first = await selectReport(ctx, "report", true, isCombineReport);
   const second = await selectReport(ctx, "report-2", true, isCombineReport);
@@ -521,31 +592,30 @@ async function commandCombine(ctx: CommandContext): Promise<void> {
     session_id: sessionId,
     name_1: stringFlag(ctx.args, "name-1") || "甲方",
     name_2: stringFlag(ctx.args, "name-2") || "乙方",
-    messages: [],
   };
-  let result: StreamResult;
-  try {
-    result = await streamRequest(ctx, "/api/combine/sse", baseBody);
-  } catch (error) {
-    if (error instanceof ApiError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`${message}；合盘会话 ID：${sessionId}，可运行 stariver history combine show --session ${sessionId} --json 恢复已保存内容`);
-  }
-  if (ctx.json) return output({ report_id_1: first.task_id, report_id_2: second.task_id, session_id: sessionId, ...result }, true);
-  if (!isInteractive(false)) return;
-  const messages: JsonObject[] = [{ role: "model", content: result.content }];
-  let followup = await ask("继续追问（直接回车退出）");
-  while (followup) {
-    messages.push({ role: "user", content: followup });
+  await streamCombine(ctx, "/api/combine/sse", baseBody, { report_id_1: first.task_id, report_id_2: second.task_id });
+}
+
+async function streamCombine(ctx: CommandContext, path: string, baseBody: JsonObject, metadata: JsonObject): Promise<void> {
+  const sessionId = String(baseBody.session_id);
+  const label = metadata.session_kind === "comparison" ? "合盘对比" : "合盘";
+  const messages: JsonObject[] = [];
+  if (!ctx.json) console.error(`${label}会话 ID：${sessionId}`);
+  while (true) {
+    let result: StreamResult;
     try {
-      result = await streamRequest(ctx, "/api/combine/sse", { ...baseBody, messages });
+      result = await streamRequest(ctx, path, { ...baseBody, messages });
     } catch (error) {
       if (error instanceof ApiError) throw error;
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`${message}；合盘会话 ID：${sessionId}，可运行 stariver history combine show --session ${sessionId} --json 恢复已保存内容`);
+      throw new Error(`${message}；${label}会话 ID：${sessionId}，可运行 stariver history combine show --session ${sessionId} --json 恢复已保存内容`);
     }
+    if (ctx.json) return output({ ...metadata, session_id: sessionId, ...result }, true);
+    if (!isInteractive(false)) return;
     messages.push({ role: "model", content: result.content });
-    followup = await ask("继续追问（直接回车退出）");
+    const followup = await ask("继续追问（直接回车退出）");
+    if (!followup) return;
+    messages.push({ role: "user", content: followup });
   }
 }
 
@@ -645,7 +715,7 @@ export async function runCommand(ctx: CommandContext): Promise<void> {
   }
   if (command === "tongpan") return await commandTongpan(ctx);
   if (command === "explain") return await commandExplain(ctx);
-  if (command === "combine") return await commandCombine(ctx);
+  if (command === "combine") return await commandCombine(ctx, action);
   if (command === "meihua") return await commandMeihua(ctx);
   if (command === "luogua") return await commandLuogua(ctx);
   if (command === "mirror") return await commandMirror(ctx);
@@ -662,6 +732,7 @@ export const HELP = `渡星河 CLI
   tongpan                                    同盘互参
   explain                                    星河解盘
   combine                                    双星映辉合盘
+  combine candidates|compare                 查询合盘对比候选或生成对比报告
   meihua                                     梅花易数
   luogua                                     星河落卦
   mirror                                     镜中人
@@ -680,6 +751,11 @@ export const HELP = `渡星河 CLI
   --list                                     动态列出大限或大运候选，不创建报告
   --ages 起始虚岁,结束虚岁                   选择 --list 返回的紫微大限
   --dayun 起始年,结束年                      选择 --list 返回的八字大运
+  --source-session <合盘会话ID>              合盘对比的第一份来源
+  --source-session-2 <合盘会话ID>            合盘对比的第二份来源
+  --session <会话ID>                          指定生成会话或读取历史
+  --session-kind all|standard|comparison     筛选合盘历史，默认 all
+  --cursor <游标>                            查询下一页历史或对比候选
   --json                                     JSON 输出且不进行交互询问
   --no-wait                                  创建长任务后立即返回
 
@@ -691,4 +767,7 @@ export const HELP = `渡星河 CLI
   stariver explain --report <id> --question "今年适合换工作吗？"
   stariver history explain show --session <id> --json
   stariver history combine show --session <id> --json
+  stariver history combine list --session-kind standard --json
+  stariver combine candidates --source-session <id1> --json
+  stariver combine compare --source-session <id1> --source-session-2 <id2> --json
 `;

@@ -1,6 +1,6 @@
 ---
 name: stariver
-description: Use the installed stariver CLI to work with 渡星河 Chinese metaphysics services. Trigger when the user asks to create or read 紫微斗数 natal, 大限, 流年, 流月 or 飞星 reports; 八字 natal, 大运 or 流年 reports; 同盘互参, 星河解盘, 双星映辉合盘, 梅花易数, 星河落卦, 镜中人 or 星河日签; to list their Stariver archives and reports; or to update the CLI and this skill.
+description: Use the installed stariver CLI to work with 渡星河 Chinese metaphysics services. Trigger when the user asks to create or read 紫微斗数 natal, 大限, 流年, 流月 or 飞星 reports; 八字 natal, 大运 or 流年 reports; 同盘互参, 星河解盘, 双星映辉合盘及合盘报告对比, 梅花易数, 星河落卦, 镜中人 or 星河日签; to list their Stariver archives and reports; or to update the CLI and this skill.
 ---
 
 # 渡星河 CLI
@@ -26,7 +26,7 @@ Call `stariver` instead of reproducing API requests. Never read or print an exis
 7. Before creating 紫微大限 or 八字大运, run the same birth-based command with `--list --json`. These read-only calls dynamically derive the valid periods from the birthday, birth time, and sex. If the user named a target age or year, select the returned period containing it; otherwise ask the user to choose from the returned periods. Never invent or alter period boundaries.
 8. Pass complete flags and `--json`. Do not rely on interactive prompts.
 9. For long report jobs, prefer `--no-wait`, return the task ID, then use `stariver reports wait <id> --json` and `stariver reports show <id> --json`. Add `--type tongpan` for 同盘 tasks.
-10. For 星河解盘 and 合盘, keep the returned `session_id`. If streaming fails or the visible output is incomplete, read the saved conversation with `stariver history explain show --session <ID> --json` or `stariver history combine show --session <ID> --json`.
+10. For 星河解盘、合盘 and 合盘对比, keep the returned `session_id`. If streaming fails or the visible output is incomplete, read the saved conversation with `stariver history explain show --session <ID> --json` or `stariver history combine show --session <ID> --json`. Surface any returned `warnings`, which can indicate that the content was not saved.
 11. Report quota, validation, and authentication errors verbatim. Do not retry 4xx errors.
 
 ## Command map
@@ -36,8 +36,11 @@ Call `stariver` instead of reproducing API requests. Never read or print an exis
 - 同盘互参：`stariver tongpan --report <紫微ID> --report-2 <八字ID>`
 - 解盘：`stariver explain --report <ID> --question <问题>`
 - 合盘：`stariver combine --report <ID1> --report-2 <ID2> --combine-type love|business|relationship`
+- 合盘对比候选：`stariver combine candidates --source-session <合盘会话ID1> --json`
+- 合盘对比：`stariver combine compare --source-session <合盘会话ID1> --source-session-2 <合盘会话ID2> --json`
 - 解盘历史：`stariver history explain list --json`；`stariver history explain show --session <ID> --json`
 - 合盘历史：`stariver history combine list --json`；`stariver history combine show --session <ID> --json`
+- 对比历史：`stariver history combine list --session-kind comparison --json`；使用相同的 `history combine show` 读取内容
 - 梅花：`stariver meihua --question <问题> [--method time|number]`
 - 落卦：`stariver luogua --question <现实处境>`
 - 镜中人：`stariver mirror --report <ID> --question <问题> --mirror-type past|future`
@@ -47,3 +50,5 @@ Call `stariver` instead of reproducing API requests. Never read or print an exis
 Use `--person <档案ID>` for birth-based reports. For direct birth data, pass `--birthday YYYY-MM-DD --sex 男|女` plus either `--shichen 0-12` or `--time HH:MM --city <城市>`.
 
 For 紫微大限, first run `stariver ziwei daxian <birth flags> --list --json`, then pass one returned `ageRange` as `--ages <start,end>`. For 八字大运, first run `stariver bazi dayun <birth flags> --list --json`, then pass one returned period as `--dayun <startYear,endYear>`. The CLI rejects intervals that were not generated from the same birth information. Pass `--year` for 流年 and `--year --month` for 流月.
+
+For 合盘报告对比, use existing 合盘 `session_id` values. Find the first source with `stariver history combine list --session-kind standard --json`, then query `combine candidates` to choose the second source. The backend matches the same 合盘类型 and exactly one common person; use the returned `common_name` and `comparison_name_1/2` to explain the pair. Do not substitute personal report IDs or existing comparison sessions as sources. Keep following `next_cursor` with `--cursor` while searching candidates, including empty pages that still return a cursor. For history pagination, use the last row's `_id` when a page contains 20 rows. Run `combine compare` with both chosen source IDs and retain its returned comparison `session_id` for reading the result later. Read both the initial comparison and later follow-ups with `history combine show`; interactive follow-ups are available when running without `--json` in a terminal.

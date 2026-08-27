@@ -5,6 +5,7 @@ const VALUE_FLAGS = new Set([
   "lng", "lat", "ages", "year", "month", "dayun", "report", "report-2", "report-type",
   "question", "mode", "method", "number1", "number2", "model", "session", "mirror-type",
   "combine-type", "relationship", "name-1", "name-2", "type", "format", "cursor",
+  "source-session", "source-session-2", "session-kind",
 ]);
 
 export function parseArgs(argv: string[]): ParsedArgs {
