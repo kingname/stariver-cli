@@ -88,7 +88,7 @@ const server = Bun.serve({
       });
     }
     if (url.pathname === "/releases/latest") {
-      return Response.json({ tag_name: "v0.2.9", assets: [] });
+      return Response.json({ tag_name: "v0.2.10", assets: [] });
     }
     return new Response("not found", { status: 404 });
   },
@@ -202,6 +202,6 @@ describe("CLI 请求映射", () => {
   test("检查 CLI 与 skill 更新", async () => {
     const result = await cli("update", "--check", "--json");
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject({ current_version: "0.2.9", latest_version: "0.2.9", release_tag: "v0.2.9" });
+    expect(JSON.parse(result.stdout)).toMatchObject({ current_version: "0.2.10", latest_version: "0.2.10", release_tag: "v0.2.10" });
   });
 });

@@ -1,6 +1,6 @@
 ---
 name: stariver
-description: Use the installed stariver CLI to work with 渡星河 Chinese metaphysics services. Trigger when the user asks to create or read 紫微斗数 natal, 大限, 流年, 流月 or 飞星 reports; 八字 natal, 大运 or 流年 reports; 同盘互参, 星河解盘, 双星映辉合盘及合盘报告对比, 梅花易数, 星河落卦, 镜中人 or 星河日签; to list their Stariver archives and reports; or to update the CLI and this skill.
+description: Use the installed stariver CLI to work with 渡星河 Chinese metaphysics services. Trigger when the user asks to create or read 紫微斗数 natal, 中州派天地人三盘, 大限, 流年, 流月 or 飞星 reports; 八字 natal, 大运 or 流年 reports; 同盘互参, 星河解盘, 双星映辉合盘及合盘报告对比, 梅花易数, 星河落卦, 镜中人 or 星河日签; to list their Stariver archives and reports; or to update the CLI and this skill.
 ---
 
 # 渡星河 CLI
@@ -31,7 +31,7 @@ Call `stariver` instead of reproducing API requests. Never read or print an exis
 
 ## Command map
 
-- 紫微：`stariver ziwei natal|daxian|liunian|liuyue|feixing`
+- 紫微：`stariver ziwei natal|zhongzhou|daxian|liunian|liuyue|feixing`
 - 八字：`stariver bazi natal|dayun|liunian`
 - 同盘互参：`stariver tongpan --report <紫微ID> --report-2 <八字ID>`
 - 解盘：`stariver explain --report <ID> --question <问题>`
@@ -48,6 +48,8 @@ Call `stariver` instead of reproducing API requests. Never read or print an exis
 - 更新：`stariver update --json`
 
 Use `--person <档案ID>` for birth-based reports. For direct birth data, pass `--birthday YYYY-MM-DD --sex 男|女` plus either `--shichen 0-12` or `--time HH:MM --city <城市>`.
+
+中州派天地人三盘使用 `stariver ziwei zhongzhou <birth flags> --no-wait --json`，目前仅支持简体中文，消耗 40 通宝。生成前说明费用并遵守上面的本次报告确认规则。基准年由服务端确定为当年，无需 `--year` 或 `--month`。查找已有报告时匹配 `report_type=ziwei`、`sub_report_type=zhongzhou`，三合派本命报告对应 `sub_report_type=main`，两者分别匹配。通过 `reports wait`、`reports show` 等待和读取报告，可继续用 `explain` 解盘；中州派报告暂不适用于合盘、镜中人、同盘互参或星河日签。
 
 For 紫微大限, first run `stariver ziwei daxian <birth flags> --list --json`, then pass one returned `ageRange` as `--ages <start,end>`. For 八字大运, first run `stariver bazi dayun <birth flags> --list --json`, then pass one returned period as `--dayun <startYear,endYear>`. The CLI rejects intervals that were not generated from the same birth information. Pass `--year` for 流年 and `--year --month` for 流月.
 

@@ -460,7 +460,7 @@ async function commandExplain(ctx: CommandContext): Promise<void> {
 }
 
 async function commandMirror(ctx: CommandContext): Promise<void> {
-  const report = await selectReport(ctx);
+  const report = await selectReport(ctx, "report", true, (row) => row.sub_report_type !== "zhongzhou");
   let question = await required(stringFlag(ctx.args, "question"), "想和镜中人说什么", ctx.json);
   const messages: JsonObject[] = [];
   let latest: StreamResult | undefined;
@@ -576,7 +576,7 @@ async function commandCombine(ctx: CommandContext, action: string): Promise<void
   if (action === "candidates") return await commandCombineCandidates(ctx);
   if (action === "compare") return await commandCombineCompare(ctx);
   if (action) throw new Error("combine 支持 candidates 和 compare；生成普通合盘时无需子命令");
-  const isCombineReport = (report: ReportRow) => report.report_type !== "tongpan";
+  const isCombineReport = (report: ReportRow) => report.report_type !== "tongpan" && report.sub_report_type !== "zhongzhou";
   const first = await selectReport(ctx, "report", true, isCombineReport);
   const second = await selectReport(ctx, "report-2", true, isCombineReport);
   if (first.task_id === second.task_id) throw new Error("合盘需要选择两份不同的报告");
@@ -704,8 +704,8 @@ export async function runCommand(ctx: CommandContext): Promise<void> {
   if (command === "reports") return await commandReports(ctx, action || "list");
   if (command === "history") return await commandHistory(ctx, action, subAction);
   if (command === "ziwei") {
-    const map: Record<string, string> = { natal: "main", daxian: "daxian", liunian: "liunian", liuyue: "liuyue", feixing: "feixing" };
-    if (!map[action]) throw new Error("ziwei 支持 natal、daxian、liunian、liuyue、feixing");
+    const map: Record<string, string> = { natal: "main", zhongzhou: "zhongzhou", daxian: "daxian", liunian: "liunian", liuyue: "liuyue", feixing: "feixing" };
+    if (!map[action]) throw new Error("ziwei 支持 natal、zhongzhou、daxian、liunian、liuyue、feixing");
     return await createReport(ctx, "ziwei", map[action]);
   }
   if (command === "bazi") {
@@ -727,7 +727,7 @@ export const HELP = `渡星河 CLI
 
 用法：stariver <命令> [子命令] [参数]
 
-  ziwei natal|daxian|liunian|liuyue|feixing  紫微报告
+  ziwei natal|zhongzhou|daxian|liunian|liuyue|feixing  紫微报告
   bazi natal|dayun|liunian                   八字报告
   tongpan                                    同盘互参
   explain                                    星河解盘
@@ -742,6 +742,10 @@ export const HELP = `渡星河 CLI
   reports list|status|wait|show              管理报告
   history explain|combine list|show          读取解盘与合盘历史
   auth status|set-token|logout               管理登录凭据
+
+中州派报告：
+  ziwei zhongzhou                            中州派·天地人三盘，40 通宝，仅简体中文
+  提供出生信息即可，基准年由服务端确定，无需 --year 或 --month。
 
 通用参数：
   --person <档案ID>                          从档案读取出生信息
@@ -761,6 +765,7 @@ export const HELP = `渡星河 CLI
 
 示例：
   stariver archives list
+  stariver ziwei zhongzhou --person <id> --no-wait --json
   stariver ziwei daxian --person <id> --list --json
   stariver bazi dayun --person <id> --list --json
   stariver ziwei liuyue --person <id> --year 2026 --month 8
