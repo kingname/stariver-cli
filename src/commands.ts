@@ -195,8 +195,17 @@ async function reportMarkdown(api: StariverApi, id: string, type = ""): Promise<
   return await api.text(query("/api/ziwei/download", { task_id: id, pdf: false, report_format: "markdown" }));
 }
 
-async function createReport(ctx: CommandContext, reportType: "ziwei" | "bazi", subType: string): Promise<void> {
+async function createReport(ctx: CommandContext, reportType: "ziwei" | "bazi" | "guanxin", subType: string): Promise<void> {
   const birth = await resolveBirth(ctx);
+  if (reportType === "guanxin" && !birth.time && !booleanFlag(ctx.args, "allow-approximate-time")) {
+    const notice = "星河观心仅收到出生时辰，将以时辰中点估算，报告会按出生时间为约数生成，精度可能受影响。";
+    if (!isInteractive(ctx.json)) {
+      throw new Error(`${notice}请取得用户确认后加 --allow-approximate-time 再执行，或提供 --birthday、--sex、--time 及 --city / --lng --lat。`);
+    }
+    console.error(notice);
+    const answer = await ask("是否按约数继续生成？[y/N]");
+    if (!["y", "yes", "是", "确认"].includes(answer.toLowerCase())) throw new Error("已取消星河观心报告生成");
+  }
   const body: JsonObject = {
     ...birth,
     task_id: crypto.randomUUID(),
@@ -280,8 +289,27 @@ async function createReport(ctx: CommandContext, reportType: "ziwei" | "bazi", s
   output(ctx.json ? { task_id: taskId, report_id: taskId, status: "completed", markdown } : markdown, ctx.json);
 }
 
+async function commandArchiveReports(ctx: CommandContext): Promise<void> {
+  let personId = stringFlag(ctx.args, "person");
+  if (!personId) {
+    if (!isInteractive(ctx.json)) throw new Error("archives reports 需要 --person <档案ID>");
+    const person = await choose("请选择档案", await listArchives(ctx.api), (item) => `${item.name} · ${item.birthday} · ${item.sex} · ${item.person_id}`);
+    personId = person.person_id;
+  }
+  const body = await ctx.api.json<JsonObject>(`/api/archive/person/${encodeURIComponent(personId)}/reports`);
+  if (body.success === false) throw new Error(String(body.message || body.error || "档案报告读取失败"));
+  const reports = asArray<ReportRow>(body.data).map(reportSummary);
+  const insights = asArray<JsonObject>(body.insights);
+  if (ctx.json) return output({ person_id: personId, reports, insights }, true);
+  if (!reports.length) console.log("该档案暂无报告");
+  reports.forEach((row) => console.log(`${row.report_id}\t${row.status}\t${row.report_type}/${row.sub_report_type}\t${row.name || row.birthday || ""}`));
+  console.log("\n星河问心历史：");
+  printInsightItems(insights);
+}
+
 async function commandReports(ctx: CommandContext, action: string): Promise<void> {
   if (action === "list") {
+    if (stringFlag(ctx.args, "person")) return await commandArchiveReports(ctx);
     const rows = (await listReports(ctx.api)).map(reportSummary);
     if (ctx.json) return output({ reports: rows }, true);
     rows.forEach((row) => console.log(`${row.report_id}\t${row.status}\t${row.report_type}/${row.sub_report_type}\t${row.name || row.birthday || ""}`));
@@ -408,6 +436,7 @@ async function streamRequest(ctx: CommandContext, path: string, body: JsonObject
         if (event.type === "meta") return;
         if (event.type === "error") throw new ApiError(String(parsed.message || event.data), 400);
         if (typeof parsed.error === "string" && parsed.error) throw new ApiError(parsed.error, 400);
+        if (parsed.error === true) throw new ApiError(String(parsed.message || content || "生成失败，请稍后重试"), 400);
         if (typeof parsed.warning === "string" && parsed.warning) {
           warnings.push(parsed.warning);
           if (!ctx.json) console.error(parsed.warning);
@@ -478,6 +507,39 @@ async function commandMirror(ctx: CommandContext): Promise<void> {
     question = await ask("继续对话（直接回车退出）");
   }
   if (ctx.json) output({ report_id: report.task_id, ...latest }, true);
+}
+
+function printInsightItems(items: JsonObject[]): void {
+  if (!items.length) return output("暂无星河问心历史", false);
+  for (const item of items) {
+    console.log(`\n${item.created_at || ""} · ${item._id} · ${item.record_count} 条问答\n\n${item.answer || ""}`);
+    for (const evidence of asArray<JsonObject>(item.evidence)) {
+      console.log(`\n依据 #${evidence.no} ${evidence.date || ""}：${evidence.quote || ""}`);
+    }
+  }
+}
+
+async function commandInsight(ctx: CommandContext, action: string): Promise<void> {
+  if (!["", "create", "list"].includes(action)) throw new Error("insight 支持 create 和 list，默认生成星河问心");
+  const reportType = stringFlag(ctx.args, "report-type") || "report_id";
+  if (!["report_id", "share_id"].includes(reportType)) throw new Error("--report-type 支持 report_id 和 share_id");
+  let reportId = stringFlag(ctx.args, "report");
+  if (!reportId) {
+    if (reportType === "share_id") throw new Error("分享报告需要 --report <分享ID>");
+    if (!isInteractive(ctx.json)) throw new Error("缺少 --report <报告ID>");
+    reportId = (await selectReport(ctx)).task_id;
+  }
+  const source = { report_id: reportId, report_type: reportType };
+  if (action === "list") {
+    const body = await ctx.api.json<JsonObject>(query("/api/starriver/insight", source));
+    if (body.success === false) throw new Error(String(body.error || "星河问心历史读取失败"));
+    if (ctx.json) return output({ ...body, ...source }, true);
+    const data = asObject(body.data);
+    console.log(`解盘问答：${data.count} 条；开放门槛：${data.required} 条；每次生成：${data.cost} 通宝`);
+    return printInsightItems(asArray<JsonObject>(data.items));
+  }
+  const result = await streamRequest(ctx, "/api/starriver/insight/sse", source, false);
+  output(ctx.json ? { ...source, ...result } : result.content, ctx.json);
 }
 
 async function commandMeihua(ctx: CommandContext): Promise<void> {
@@ -701,6 +763,7 @@ export async function runCommand(ctx: CommandContext): Promise<void> {
     persons.forEach((person) => console.log(`${person.person_id}\t${person.name}\t${person.birthday}\t${person.shichen}\t${person.sex}\t${person.report_count || 0}份报告`));
     return;
   }
+  if (command === "archives" && action === "reports") return await commandArchiveReports(ctx);
   if (command === "reports") return await commandReports(ctx, action || "list");
   if (command === "history") return await commandHistory(ctx, action, subAction);
   if (command === "ziwei") {
@@ -713,12 +776,17 @@ export async function runCommand(ctx: CommandContext): Promise<void> {
     if (!map[action]) throw new Error("bazi 支持 natal、dayun、liunian");
     return await createReport(ctx, "bazi", map[action]);
   }
+  if (command === "guanxin") {
+    if (action) throw new Error("guanxin 无需子命令，请直接提供出生信息或 --person <档案ID>");
+    return await createReport(ctx, "guanxin", "main");
+  }
   if (command === "tongpan") return await commandTongpan(ctx);
   if (command === "explain") return await commandExplain(ctx);
   if (command === "combine") return await commandCombine(ctx, action);
   if (command === "meihua") return await commandMeihua(ctx);
   if (command === "luogua") return await commandLuogua(ctx);
   if (command === "mirror") return await commandMirror(ctx);
+  if (command === "insight") return await commandInsight(ctx, action);
   if (command === "daily-sign") return await commandDailySign(ctx);
   throw new Error(`未知命令：${command}\n\n${HELP}`);
 }
@@ -729,6 +797,7 @@ export const HELP = `渡星河 CLI
 
   ziwei natal|zhongzhou|daxian|liunian|liuyue|feixing  紫微报告
   bazi natal|dayun|liunian                   八字报告
+  guanxin                                    星河观心报告，40 通宝，仅简体中文
   tongpan                                    同盘互参
   explain                                    星河解盘
   combine                                    双星映辉合盘
@@ -736,9 +805,11 @@ export const HELP = `渡星河 CLI
   meihua                                     梅花易数
   luogua                                     星河落卦
   mirror                                     镜中人
+  insight [create|list]                      生成星河问心或查询门槛与历史
   daily-sign                                 星河日签
   update                                     更新 CLI 与 skill
   archives list                              列出档案
+  archives reports --person <档案ID>        查询该档案的报告与问心历史
   reports list|status|wait|show              管理报告
   history explain|combine list|show          读取解盘与合盘历史
   auth status|set-token|logout               管理登录凭据
@@ -747,8 +818,13 @@ export const HELP = `渡星河 CLI
   ziwei zhongzhou                            中州派·天地人三盘，40 通宝，仅简体中文
   提供出生信息即可，基准年由服务端确定，无需 --year 或 --month。
 
+星河问心：
+  insight --report <报告ID>                  汇总同生辰解盘问答，当前需 20 条、2 通宝
+  insight list --report <报告ID>             查询当前门槛、费用及最近 20 份结果与依据
+  --report-type share_id                    使用 --report 指定分享ID，默认 report_id
+
 通用参数：
-  --person <档案ID>                          从档案读取出生信息
+  --person <档案ID>                          从档案读取出生信息，或按档案查询报告
   --birthday YYYY-MM-DD --sex 男|女          直接输入出生信息
   --shichen 0-12                             使用真太阳时时辰
   --time HH:MM --city 城市                   使用城市钟表时间
@@ -762,14 +838,20 @@ export const HELP = `渡星河 CLI
   --cursor <游标>                            查询下一页历史或对比候选
   --json                                     JSON 输出且不进行交互询问
   --no-wait                                  创建长任务后立即返回
+  --allow-approximate-time                   已确认观心报告使用时辰估算出生时间
 
 示例：
   stariver archives list
+  stariver archives reports --person <id> --json
+  stariver reports list --person <id> --json
   stariver ziwei zhongzhou --person <id> --no-wait --json
+  stariver guanxin --person <id> --no-wait --json
   stariver ziwei daxian --person <id> --list --json
   stariver bazi dayun --person <id> --list --json
   stariver ziwei liuyue --person <id> --year 2026 --month 8
   stariver explain --report <id> --question "今年适合换工作吗？"
+  stariver insight list --report <id> --json
+  stariver insight --report <id> --json
   stariver history explain show --session <id> --json
   stariver history combine show --session <id> --json
   stariver history combine list --session-kind standard --json

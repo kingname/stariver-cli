@@ -15,6 +15,21 @@ bun run build
 
 常用命令包括 `stariver daily-sign --report <紫微本命ID>` 生成星河日签，以及 `stariver update` 自动更新 CLI 与随包分发的 Codex / Claude Code skill。
 
+## 按星盘档案查询报告
+
+```bash
+stariver archives list --json
+stariver archives reports --person <档案ID> --json
+
+# 同样支持通过报告列表按档案查询
+stariver reports list --person <档案ID> --json
+
+# 从 reports 中取得观心报告的 report_id 后读取正文
+stariver reports show <观心报告ID> --json
+```
+
+档案报告查询返回 `person_id`、`reports`（报告元数据）和 `insights`（星河问心历史，含回答与引用依据）。报告由后端按该档案的生日、时辰、性别关联，包含观心等已有报告；观心对应 `report_type=guanxin`、`sub_report_type=main`。问心历史可直接读取 `insights`，无需生成新报告。终端中运行 `archives reports` 可交互选择档案；JSON 模式需提供 `--person`。`archives list` 仍只列出人物及统计。
+
 ## 中州派紫微报告
 
 `stariver ziwei zhongzhou` 生成中州派·天地人三盘报告，消耗 40 通宝，目前仅支持简体中文。基准年由服务端设为当年，报告覆盖当年及未来五年，无需传入 `--year` 或 `--month`。
@@ -34,6 +49,45 @@ stariver reports show <报告ID> --json
 支持已有的 `--time HH:MM --city <城市>` 或 `--time HH:MM --lng <经度> --lat <纬度>` 钟表时间输入。不加 `--no-wait` 时会等待生成完成并输出报告。`reports list --json` 中可通过 `report_type=ziwei`、`sub_report_type=zhongzhou` 识别中州派报告。
 
 生成后可使用 `stariver explain --report <报告ID> --question <问题>` 解盘。中州派报告暂不适用于合盘、镜中人、同盘互参或星河日签。
+
+## 星河观心
+
+`stariver guanxin` 根据出生信息生成星河观心报告，消耗 40 通宝，目前仅支持简体中文，无需解盘问答记录。
+
+```bash
+# 使用已有档案创建报告
+stariver guanxin --person <档案ID> --no-wait --json
+
+# 直接提供出生日期、钟表时间及城市
+stariver guanxin --birthday 1990-01-01 --sex 男 --time 06:30 --city 北京 --name 张三 --no-wait --json
+
+# 仅知道时辰也可生成
+stariver guanxin --birthday 1990-01-01 --sex 男 --shichen 3 --no-wait --json
+
+# 等待完成并读取完整 Markdown
+stariver reports wait <报告ID> --json
+stariver reports show <报告ID> --json
+```
+
+也支持 `--time HH:MM --lng <经度> --lat <纬度>`。使用 `--person` 时沿用档案的生日、时辰和性别；仅有时辰时，后端以时辰中点估算，并按出生时间为约数生成报告。终端会提示精度影响并要求二次确认，默认取消；JSON 或非交互模式会先报错提示，取得用户确认后才加 `--allow-approximate-time` 重试。上面的档案及时辰示例在 JSON 模式下都会先触发该提示。需要精确时间时请直接提供出生日期、钟表时间及地点。不加 `--no-wait` 会等待生成完成并输出报告。可在 `reports list --json` 中通过 `report_type=guanxin`、`sub_report_type=main` 识别观心报告。
+
+## 星河问心
+
+星河问心汇总当前用户在同一生辰（生日、时辰、性别）下、跨报告与会话的星河解盘问答，指出反复讨论背后的问题。专业版工作台会话不计入。当前至少需要 20 条问答，每次生成消耗 2 通宝；实际门槛和费用以查询接口返回为准。
+
+```bash
+# 查询问答数量、生成门槛、费用，以及最近 20 份结果与引用依据
+stariver insight list --report <报告ID> --json
+
+# 生成并等待完整结果；也可写成 insight create
+stariver insight --report <报告ID> --json
+
+# 使用后端授权可访问的分享报告
+stariver insight list --report <分享ID> --report-type share_id --json
+stariver insight --report <分享ID> --report-type share_id --json
+```
+
+生成命令复用流式断线续传，返回 `report_id`、`report_type` 和 `content`；不需要 `--question`，也不支持 `--no-wait`。终端交互模式下省略 `--report` 可选择已有报告。查询返回 `data.count`、`data.required`、`data.cost` 和 `data.items`；历史结果含 `answer`、`evidence`、`record_count` 和 `created_at`。通过 `insight list` 读取已保存的结果与依据，无需使用 `reports wait/show`。
 
 ## 合盘报告对比
 
