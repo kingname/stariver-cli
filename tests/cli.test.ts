@@ -3,12 +3,18 @@ import { afterAll, describe, expect, test } from "bun:test";
 let createBody: Record<string, unknown> = {};
 let dailySignBody: Record<string, unknown> = {};
 let combineStreamAttempts = 0;
+let combineBody: Record<string, unknown> = {};
+let baziCheckBody: Record<string, unknown> = {};
 const server = Bun.serve({
   port: 0,
   async fetch(request) {
     const url = new URL(request.url);
     if (url.pathname === "/api/archive/person/list") {
-      return Response.json({ success: true, data: { persons: [{ person_id: "p1", name: "甲", birthday: "1990-01-01", shichen: 3, sex: "男" }] } });
+      return Response.json({ success: true, data: { persons: [
+        { person_id: "p1", name: "甲", birthday: "1990-01-01", shichen: 3, sex: "男", latest_ziwei_main_task_id: "z1", latest_bazi_main_task_id: "b1" },
+        { person_id: "p2", name: "乙", birthday: "1992-05-06", shichen: 6, sex: "女", latest_ziwei_main_task_id: null, latest_bazi_main_task_id: "b2" },
+        { person_id: "p3", name: "丙", birthday: "1995-03-04", shichen: 1, sex: "男", latest_ziwei_main_task_id: null, latest_bazi_main_task_id: null },
+      ] } });
     }
     if (url.pathname === "/api/report/query") {
       return Response.json({
@@ -20,6 +26,12 @@ const server = Bun.serve({
           status: "completed",
           birthday: "1990-01-01",
           result: "这段报告正文不应出现在列表中",
+        }, {
+          task_id: "g1",
+          report_type: "guanxin",
+          sub_report_type: "main",
+          status: "completed",
+          birthday: "1990-01-01",
         }],
       });
     }
@@ -39,12 +51,34 @@ const server = Bun.serve({
       });
     }
     if (url.pathname === "/api/combine/history") {
+      const sessionId = url.searchParams.get("session_id");
+      if (sessionId === "failed-session") {
+        return Response.json({
+          success: true,
+          data: [{ _id: "c2", session_id: sessionId, question: "甲与乙的姻缘合盘", answer: "", is_initial: true, status: "failed", error: "排盘服务暂时不可用，本次没有扣除通宝，请稍后重新生成合盘。" }],
+        });
+      }
       return Response.json({
         success: true,
-        data: [{ _id: "c1", session_id: url.searchParams.get("session_id"), question: "甲与乙的姻缘合盘", answer: "相处重在沟通。", created_at: "2026-08-20T08:00:00Z" }],
+        data: [{ _id: "c1", session_id: sessionId, question: "甲与乙的姻缘合盘", answer: "相处重在沟通。", is_initial: true, status: "completed", created_at: "2026-08-20T08:00:00Z" }],
+      });
+    }
+    if (url.pathname === "/api/combine/bazi_check") {
+      baziCheckBody = await request.json() as Record<string, unknown>;
+      return Response.json({
+        success: true,
+        data: [{ slot: 1, has_bazi: true }, { slot: 2, has_bazi: baziCheckBody.report_id_2 !== "z2-nobazi" }],
+        same_person: baziCheckBody.report_id_2 === "z2-same",
       });
     }
     if (url.pathname === "/api/combine/sse") {
+      combineBody = await request.json() as Record<string, unknown>;
+      if (combineBody.session_id !== "retry-session") {
+        const chunk = combineBody.session_id === "failed-session" ? "排盘服务暂时不可用，本次没有扣除通宝，请稍后重新生成合盘。" : "合盘报告";
+        return new Response(`id: 1\ndata: ${JSON.stringify({ meta: { key_palaces: ["夫妻"] } })}\n\nid: 2\ndata: ${JSON.stringify({ chunk })}\n\nid: 3\ndata: [DONE]\n\n`, {
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      }
       combineStreamAttempts += 1;
       if (combineStreamAttempts <= 6) {
         return new Response(`id: ${combineStreamAttempts}\ndata: {"chunk":"${combineStreamAttempts}"}\n\n`, {
@@ -88,7 +122,7 @@ const server = Bun.serve({
       });
     }
     if (url.pathname === "/releases/latest") {
-      return Response.json({ tag_name: "v0.2.11", assets: [] });
+      return Response.json({ tag_name: "v0.2.12", assets: [] });
     }
     return new Response("not found", { status: 404 });
   },
@@ -196,12 +230,54 @@ describe("CLI 请求映射", () => {
     );
     expect(result.exitCode).toBe(0);
     expect(combineStreamAttempts).toBe(7);
-    expect(JSON.parse(result.stdout).content).toBe("123456完成");
+    expect(JSON.parse(result.stdout)).toMatchObject({ content: "123456完成", status: "completed" });
   }, 10_000);
+
+  test("合盘按档案选人，紫微本命优先，没有时用八字本命", async () => {
+    const result = await cli("combine", "--person", "p1", "--person-2", "p2", "--session", "person-session", "--json");
+    expect(result.exitCode).toBe(0);
+    expect(combineBody).toMatchObject({ report_id_1: "z1", report_id_2: "b2", name_1: "甲", name_2: "乙", combine_type: "love", messages: [] });
+    expect(JSON.parse(result.stdout)).toMatchObject({ person_id_1: "p1", person_id_2: "p2", content: "合盘报告", status: "completed" });
+  });
+
+  test("合盘拒绝没有本命报告的档案、同一档案与观心报告", async () => {
+    const noReport = await cli("combine", "--person", "p1", "--person-2", "p3", "--json");
+    expect(noReport.exitCode).toBe(2);
+    expect(JSON.parse(noReport.stdout).error).toContain("丙");
+
+    const samePerson = await cli("combine", "--person", "p1", "--person-2", "p1", "--json");
+    expect(samePerson.exitCode).toBe(2);
+
+    const guanxin = await cli("combine", "--report", "g1", "--person-2", "p2", "--json");
+    expect(guanxin.exitCode).toBe(2);
+    expect(JSON.parse(guanxin.stdout).error).toContain("不适用");
+  });
+
+  test("合盘生成前检查同一人与缺少八字报告", async () => {
+    const same = await cli("combine", "--person", "p1", "--report-2", "z2-same", "--json");
+    expect(same.exitCode).toBe(2);
+    expect(JSON.parse(same.stdout).error).toContain("同盘互参");
+
+    combineBody = {};
+    const missing = await cli("combine", "--person", "p1", "--report-2", "z2-nobazi", "--name-2", "丁", "--json");
+    expect(missing.exitCode).toBe(2);
+    expect(JSON.parse(missing.stdout).error).toContain("--allow-missing-bazi");
+    expect(combineBody).toEqual({});
+
+    const allowed = await cli("combine", "--person", "p1", "--report-2", "z2-nobazi", "--name-2", "丁", "--allow-missing-bazi", "--json");
+    expect(allowed.exitCode).toBe(0);
+    expect(JSON.parse(allowed.stdout).warnings[0]).toContain("丁还没有八字报告");
+  });
+
+  test("合盘生成失败时返回失败原因而不是报告内容", async () => {
+    const result = await cli("combine", "--person", "p1", "--person-2", "p2", "--session", "failed-session", "--json");
+    expect(result.exitCode).toBe(2);
+    expect(JSON.parse(result.stdout).error).toContain("排盘服务暂时不可用");
+  });
 
   test("检查 CLI 与 skill 更新", async () => {
     const result = await cli("update", "--check", "--json");
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout)).toMatchObject({ current_version: "0.2.11", latest_version: "0.2.11", release_tag: "v0.2.11" });
+    expect(JSON.parse(result.stdout)).toMatchObject({ current_version: "0.2.12", latest_version: "0.2.12", release_tag: "v0.2.12" });
   });
 });

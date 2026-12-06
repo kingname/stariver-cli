@@ -89,6 +89,27 @@ stariver insight --report <分享ID> --report-type share_id --json
 
 生成命令复用流式断线续传，返回 `report_id`、`report_type` 和 `content`；不需要 `--question`，也不支持 `--no-wait`。终端交互模式下省略 `--report` 可选择已有报告。查询返回 `data.count`、`data.required`、`data.cost` 和 `data.items`；历史结果含 `answer`、`evidence`、`record_count` 和 `created_at`。通过 `insight list` 读取已保存的结果与依据，无需使用 `reports wait/show`。
 
+## 双星映辉合盘
+
+合盘按星盘档案选人：每位命主取档案最新的紫微本命报告，没有时使用八字本命报告，双方的紫微盘与八字盘由服务端重新排出。首轮报告消耗 20 通宝，生成约需 3–5 分钟；之后每次追问消耗 10 通宝。
+
+```bash
+# 找到双方的档案 ID
+stariver archives list --json
+
+# 生成姻缘合盘（business 为事业合盘，relationship 为关系合盘并需 --relationship <关系描述>）
+stariver combine --person <档案ID1> --person-2 <档案ID2> --combine-type love --json
+
+# 读取保存的合盘报告与追问
+stariver history combine show --session <返回的会话ID> --json
+```
+
+称呼默认使用档案姓名，可用 `--name-1`、`--name-2` 覆盖。仍可用 `--report`、`--report-2` 直接指定报告 ID，但观心、中州派和同盘报告不能用于合盘。终端中省略档案参数可交互选择，生成前会显示费用并要求确认。
+
+生成前会检查双方：两份报告出生信息完全相同时直接拒绝，请改用同盘互参；一方没有八字报告时，合盘不会判断该方的八字旺衰与喜用。终端会提示并要求确认；JSON 或非交互模式会先报错提示，取得用户确认后加 `--allow-missing-bazi` 重试。
+
+报告在后台生成，成功后才扣费。生成失败时命令返回失败原因且不扣费；JSON 结果中的 `status` 为 `completed` 表示已保存。流式连接中断时不要重新生成，用 `history combine show` 查看首轮记录的 `status`（`generating`、`failed` 或 `completed`）。`history combine list` 也会返回每个会话的 `status`。
+
 ## 合盘报告对比
 
 选择两份同类型、恰好包含一个共同人物的已有合盘，例如 A 与 B、A 与 C 的两份姻缘合盘。使用合盘的 `session_id`，与个人报告的 `report_id` 区分。

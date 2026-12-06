@@ -42,4 +42,6 @@ export interface ArchivePerson extends JsonObject {
   shichen: number;
   sex: "男" | "女";
   report_count?: number;
+  latest_ziwei_main_task_id?: string | null;
+  latest_bazi_main_task_id?: string | null;
 }

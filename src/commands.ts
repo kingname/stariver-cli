@@ -356,14 +356,17 @@ async function commandHistory(ctx: CommandContext, kind: string, requestedAction
       }));
       if (body.success === false) throw new Error(String(body.message || "合盘历史读取失败"));
       if (ctx.json) return output(body, true);
-      asArray<JsonObject>(body.data).forEach((item) => {
-        console.log(`${item.session_id}\t${item.created_at || ""}\t${combinePeopleLabel(item)}\t${item.combine_type || ""}`);
-      });
+      asArray<JsonObject>(body.data).forEach((item) => console.log(combineSessionLine(item)));
       return;
     }
     if (!sessionId) throw new Error("history combine show 需要 --session <会话ID>");
     const body = await ctx.api.json<JsonObject>(query("/api/combine/history", { session_id: sessionId }));
-    return output(ctx.json ? body : historyTranscript(asArray<JsonObject>(body.data)), ctx.json);
+    if (ctx.json) return output(body, true);
+    return output(historyTranscript(asArray<JsonObject>(body.data).map((record) => {
+      if (record.status === "generating") return { ...record, answer: "（合盘报告仍在后台生成，请稍后再查看）" };
+      if (record.status === "failed") return { ...record, answer: `（合盘报告生成失败，没有扣除通宝${record.error ? `：${record.error}` : ""}）` };
+      return record;
+    })), false);
   }
 
   if (action === "list") {
@@ -578,9 +581,16 @@ async function commandLuogua(ctx: CommandContext): Promise<void> {
   }
 }
 
+const COMBINE_STATUS_LABELS: Record<string, string> = { generating: "生成中", failed: "生成失败" };
+
 function combinePeopleLabel(item: JsonObject): string {
   if (item.common_name) return `合盘对比 · ${item.common_name} · ${item.comparison_name_1} vs ${item.comparison_name_2}`;
   return `${item.name_1 || "甲方"} × ${item.name_2 || "乙方"}`;
+}
+
+function combineSessionLine(item: JsonObject): string {
+  const status = COMBINE_STATUS_LABELS[String(item.status || "")];
+  return `${item.session_id}\t${item.created_at || ""}\t${status ? `[${status}] ` : ""}${combinePeopleLabel(item)}\t${item.combine_type || ""}`;
 }
 
 async function selectCombineSession(ctx: CommandContext, flagName: string, sourceSessionId = ""): Promise<string> {
@@ -596,10 +606,12 @@ async function selectCombineSession(ctx: CommandContext, flagName: string, sourc
       cursor,
     }));
     if (body.success === false) throw new Error(String(body.message || "合盘列表读取失败"));
-    const rows = asArray<JsonObject>(body.data);
+    const page = asArray<JsonObject>(body.data);
     cursor = sourceSessionId
       ? String(body.next_cursor || "")
-      : rows.length === 20 ? String(rows.at(-1)?._id || "") : "";
+      : page.length === 20 ? String(page.at(-1)?._id || "") : "";
+    // 生成中或失败的合盘不能作为对比来源
+    const rows = page.filter((item) => !item.status || item.status === "completed");
     if (!rows.length && cursor) continue;
     const selected = await choose<JsonObject | null>(
       sourceSessionId ? "请选择要对比的另一份合盘" : "请选择来源合盘",
@@ -618,7 +630,7 @@ async function commandCombineCandidates(ctx: CommandContext): Promise<void> {
   if (body.success === false) throw new Error(String(body.message || "合盘候选读取失败"));
   if (ctx.json) return output(body, true);
   const rows = asArray<JsonObject>(body.data);
-  rows.forEach((item) => console.log(`${item.session_id}\t${item.created_at || ""}\t${combinePeopleLabel(item)}\t${item.combine_type || ""}`));
+  rows.forEach((item) => console.log(combineSessionLine(item)));
   if (!rows.length) console.log("本页没有可对比的合盘。");
   if (body.next_cursor) console.error(`继续查询：stariver combine candidates --source-session ${sourceSessionId} --cursor ${body.next_cursor}`);
 }
@@ -634,34 +646,141 @@ async function commandCombineCompare(ctx: CommandContext): Promise<void> {
   }, { session_kind: "comparison", ...sources });
 }
 
+const COMBINE_COST_INITIAL = 20;
+const COMBINE_COST_FOLLOWUP = 10;
+const isCombineReport = (report: ReportRow) =>
+  !["tongpan", "guanxin"].includes(report.report_type || "") && report.sub_report_type !== "zhongzhou";
+// 与网页一致：优先用档案最新的紫微本命，没有才用八字本命；双方的紫微盘与八字盘都由后端重新排出
+const personCombineReportId = (person: ArchivePerson) =>
+  person.latest_ziwei_main_task_id || person.latest_bazi_main_task_id || "";
+
+type CombineParty = { task_id: string; name: string; person_id?: string };
+
+async function selectCombineParty(ctx: CommandContext, slot: 1 | 2, archives: () => Promise<ArchivePerson[]>): Promise<CombineParty> {
+  const personFlag = slot === 1 ? "person" : "person-2";
+  const reportFlag = slot === 1 ? "report" : "report-2";
+  const personId = stringFlag(ctx.args, personFlag);
+  if (!personId && stringFlag(ctx.args, reportFlag)) {
+    return { task_id: (await selectReport(ctx, reportFlag, true, isCombineReport)).task_id, name: "" };
+  }
+  let person: ArchivePerson | undefined;
+  if (personId) {
+    person = (await archives()).find((item) => item.person_id === personId);
+    if (!person) throw new Error(`找不到档案：${personId}`);
+  } else {
+    if (!isInteractive(ctx.json)) throw new Error(`缺少 --${personFlag} <档案ID>`);
+    person = await choose(
+      `请选择第${slot === 1 ? "一" : "二"}位命主的档案`,
+      (await archives()).filter(personCombineReportId),
+      (item) => `${item.name} · ${item.birthday} · 时辰${item.shichen} · ${item.sex} · ${item.person_id}`,
+    );
+  }
+  const taskId = personCombineReportId(person);
+  if (!taskId) throw new Error(`档案「${person.name}」还没有已完成的紫微或八字本命报告，请先生成后再合盘`);
+  return { task_id: taskId, name: person.name, person_id: person.person_id };
+}
+
+async function confirmCombine(ctx: CommandContext, notices: string[]): Promise<void> {
+  if (!ctx.json) for (const notice of notices) console.error(notice);
+  if (!isInteractive(ctx.json)) return;
+  console.error(`双星映辉合盘首轮报告消耗 ${COMBINE_COST_INITIAL} 通宝，之后每次追问 ${COMBINE_COST_FOLLOWUP} 通宝，生成约需 3–5 分钟。`);
+  const answer = await ask("确认生成合盘？[y/N]");
+  if (!["y", "yes", "是", "确认"].includes(answer.toLowerCase())) throw new Error("已取消合盘生成");
+}
+
+// 生成前检查：同一人的两份报告直接拒绝；缺八字报告的一方需要用户知情后才继续
+async function checkCombinePremise(ctx: CommandContext, ids: JsonObject, names: [string, string]): Promise<string[]> {
+  let check: JsonObject;
+  try {
+    check = await ctx.api.post<JsonObject>("/api/combine/bazi_check", ids);
+  } catch {
+    return []; // 与网页一致，检查失败不拦截合盘
+  }
+  if (check.same_person) {
+    throw new Error("两份报告的出生日期、时辰和性别完全相同，看起来是同一个人，无法做双人合盘。请选择两位不同的命主；想对照同一个人的紫微与八字，请使用同盘互参（stariver tongpan）。");
+  }
+  return asArray<JsonObject>(check.data)
+    .filter((item) => item.has_bazi === false)
+    .map((item) => {
+      const name = names[Number(item.slot) === 2 ? 1 : 0];
+      return `${name}还没有八字报告：合盘会照常分析双方的紫微盘与八字干支关系，但不会判断${name}的八字旺衰与喜用。先为${name}生成八字本命报告，合盘会更完整。`;
+    });
+}
+
 async function commandCombine(ctx: CommandContext, action: string): Promise<void> {
   if (action === "candidates") return await commandCombineCandidates(ctx);
   if (action === "compare") return await commandCombineCompare(ctx);
   if (action) throw new Error("combine 支持 candidates 和 compare；生成普通合盘时无需子命令");
-  const isCombineReport = (report: ReportRow) => report.report_type !== "tongpan" && report.sub_report_type !== "zhongzhou";
-  const first = await selectReport(ctx, "report", true, isCombineReport);
-  const second = await selectReport(ctx, "report-2", true, isCombineReport);
+  let archiveCache: Promise<ArchivePerson[]> | undefined;
+  const archives = () => archiveCache ??= listArchives(ctx.api);
+  const first = await selectCombineParty(ctx, 1, archives);
+  const second = await selectCombineParty(ctx, 2, archives);
+  if (first.person_id && first.person_id === second.person_id) throw new Error("合盘需要选择两位不同的命主档案");
   if (first.task_id === second.task_id) throw new Error("合盘需要选择两份不同的报告");
   const combineType = stringFlag(ctx.args, "combine-type") || "love";
+  if (!["love", "business", "relationship"].includes(combineType)) throw new Error("--combine-type 支持 love、business 和 relationship");
+  const name1 = stringFlag(ctx.args, "name-1") || first.name || "甲方";
+  const name2 = stringFlag(ctx.args, "name-2") || second.name || "乙方";
+  const ids = { report_id_1: first.task_id, report_id_1_type: "report_id", report_id_2: second.task_id, report_id_2_type: "report_id" };
+  const baziNotices = await checkCombinePremise(ctx, ids, [name1, name2]);
+  if (baziNotices.length && !isInteractive(ctx.json) && !booleanFlag(ctx.args, "allow-missing-bazi")) {
+    throw new Error(`${baziNotices.join("")}请取得用户确认后加 --allow-missing-bazi 再执行，或先生成八字本命报告。`);
+  }
+  await confirmCombine(ctx, baziNotices);
   const sessionId = stringFlag(ctx.args, "session") || crypto.randomUUID();
   const baseBody: JsonObject = {
-    report_id_1: first.task_id,
-    report_id_1_type: "report_id",
-    report_id_2: second.task_id,
-    report_id_2_type: "report_id",
+    ...ids,
     combine_type: combineType,
     relationship: combineType === "relationship" ? stringFlag(ctx.args, "relationship") : "",
     session_id: sessionId,
-    name_1: stringFlag(ctx.args, "name-1") || "甲方",
-    name_2: stringFlag(ctx.args, "name-2") || "乙方",
+    name_1: name1,
+    name_2: name2,
   };
-  await streamCombine(ctx, "/api/combine/sse", baseBody, { report_id_1: first.task_id, report_id_2: second.task_id });
+  await streamCombine(ctx, "/api/combine/sse", baseBody, {
+    report_id_1: first.task_id,
+    report_id_2: second.task_id,
+    ...(first.person_id ? { person_id_1: first.person_id } : {}),
+    ...(second.person_id ? { person_id_2: second.person_id } : {}),
+  }, baziNotices);
 }
 
-async function streamCombine(ctx: CommandContext, path: string, baseBody: JsonObject, metadata: JsonObject): Promise<void> {
+async function readCombineHistory(ctx: CommandContext, sessionId: string): Promise<JsonObject[]> {
+  return asArray<JsonObject>((await ctx.api.json<JsonObject>(query("/api/combine/history", { session_id: sessionId }))).data);
+}
+
+// 合盘在后台生成并保存，失败原因也会作为正文推送；结束后读回保存状态，避免把报错当成报告
+async function verifyCombineSaved(
+  ctx: CommandContext, sessionId: string, content: string, previousCount: number,
+): Promise<{ count: number; status: string; warning?: string }> {
+  let records: JsonObject[];
+  try {
+    records = await readCombineHistory(ctx, sessionId);
+  } catch {
+    return { count: previousCount + 1, status: "unknown", warning: `无法确认合盘保存状态，请运行 stariver history combine show --session ${sessionId} --json 查看。` };
+  }
+  const reason = content.trim();
+  if (previousCount === 0) {
+    const initial = records.find((item) => item.is_initial);
+    if (!initial) return { count: records.length, status: "unknown", warning: "合盘内容未保存，请稍后查看合盘历史。" };
+    const status = String(initial.status || "completed");
+    if (status === "failed") throw new Error(`合盘报告生成失败，没有扣除通宝：${String(initial.error || reason || "请重新生成合盘。")}`);
+    if (status === "generating") {
+      return { count: records.length, status, warning: `合盘报告仍在后台生成，请稍后运行 stariver history combine show --session ${sessionId} --json 查看，不要重新生成。` };
+    }
+    return { count: records.length, status };
+  }
+  if (records.length <= previousCount) throw new Error(`追问失败，没有扣除通宝：${reason || "请稍后重试。"}`);
+  return { count: records.length, status: "completed" };
+}
+
+async function streamCombine(
+  ctx: CommandContext, path: string, baseBody: JsonObject, metadata: JsonObject, notices: string[] = [],
+): Promise<void> {
   const sessionId = String(baseBody.session_id);
-  const label = metadata.session_kind === "comparison" ? "合盘对比" : "合盘";
+  const comparison = metadata.session_kind === "comparison";
+  const label = comparison ? "合盘对比" : "合盘";
   const messages: JsonObject[] = [];
+  let savedCount = 0;
   if (!ctx.json) console.error(`${label}会话 ID：${sessionId}`);
   while (true) {
     let result: StreamResult;
@@ -670,12 +789,28 @@ async function streamCombine(ctx: CommandContext, path: string, baseBody: JsonOb
     } catch (error) {
       if (error instanceof ApiError) throw error;
       const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`${message}；${label}会话 ID：${sessionId}，可运行 stariver history combine show --session ${sessionId} --json 恢复已保存内容`);
+      const hint = comparison
+        ? `可运行 stariver history combine show --session ${sessionId} --json 恢复已保存内容`
+        : `合盘会在后台继续生成，请稍后运行 stariver history combine show --session ${sessionId} --json 查看，不要重新生成以免重复扣费`;
+      throw new Error(`${message}；${label}会话 ID：${sessionId}，${hint}`);
     }
-    if (ctx.json) return output({ ...metadata, session_id: sessionId, ...result }, true);
-    if (!isInteractive(false)) return;
+    let status: string | undefined;
+    const warnings = [...(messages.length ? [] : notices), ...(result.warnings || [])];
+    if (!comparison) {
+      const saved = await verifyCombineSaved(ctx, sessionId, result.content, savedCount);
+      savedCount = saved.count;
+      status = saved.status;
+      if (saved.warning) {
+        warnings.push(saved.warning);
+        if (!ctx.json) console.error(saved.warning);
+      }
+    }
+    if (ctx.json) {
+      return output({ ...metadata, session_id: sessionId, ...result, ...(status ? { status } : {}), warnings: warnings.length ? warnings : undefined }, true);
+    }
+    if (!isInteractive(false) || (status && status !== "completed")) return;
     messages.push({ role: "model", content: result.content });
-    const followup = await ask("继续追问（直接回车退出）");
+    const followup = await ask(comparison ? "继续追问（直接回车退出）" : `继续追问（每次 ${COMBINE_COST_FOLLOWUP} 通宝，直接回车退出）`);
     if (!followup) return;
     messages.push({ role: "user", content: followup });
   }
@@ -800,7 +935,7 @@ export const HELP = `渡星河 CLI
   guanxin                                    星河观心报告，40 通宝，仅简体中文
   tongpan                                    同盘互参
   explain                                    星河解盘
-  combine                                    双星映辉合盘
+  combine --person <档案ID> --person-2 <档案ID>  双星映辉合盘，首轮 20 通宝，追问每次 10 通宝
   combine candidates|compare                 查询合盘对比候选或生成对比报告
   meihua                                     梅花易数
   luogua                                     星河落卦
@@ -831,6 +966,9 @@ export const HELP = `渡星河 CLI
   --list                                     动态列出大限或大运候选，不创建报告
   --ages 起始虚岁,结束虚岁                   选择 --list 返回的紫微大限
   --dayun 起始年,结束年                      选择 --list 返回的八字大运
+  --person-2 <档案ID>                        合盘的第二位命主档案
+  --combine-type love|business|relationship  合盘类型，默认 love
+  --allow-missing-bazi                       已确认在一方或双方缺八字报告时继续合盘
   --source-session <合盘会话ID>              合盘对比的第一份来源
   --source-session-2 <合盘会话ID>            合盘对比的第二份来源
   --session <会话ID>                          指定生成会话或读取历史
@@ -853,6 +991,7 @@ export const HELP = `渡星河 CLI
   stariver insight list --report <id> --json
   stariver insight --report <id> --json
   stariver history explain show --session <id> --json
+  stariver combine --person <id1> --person-2 <id2> --combine-type love --json
   stariver history combine show --session <id> --json
   stariver history combine list --session-kind standard --json
   stariver combine candidates --source-session <id1> --json
